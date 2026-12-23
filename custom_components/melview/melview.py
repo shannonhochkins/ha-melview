@@ -3,6 +3,7 @@
 from asyncio import timeout
 import json
 import logging
+import math
 import time
 
 from aiohttp import ClientError, ClientSession
@@ -41,6 +42,8 @@ FANSTAGES = {
     4: {2: "low", 3: "medium", 5: "high", 6: "Max"},
     5: {1: "low", 2: "medium", 3: "Medium High", 5: "high", 6: "Max"},
 }
+
+ZONE_IDS = {str(i) for i in range(1, 11)}
 
 LOSSNAY_PRESETS = {
     "Lossnay": 1,
@@ -178,14 +181,24 @@ class MelViewAuthentication:
             return False
 
 
+def _number(value):
+    """Read a finite number from the API, which also uses numeric strings."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 class MelViewZone:
     """A zone of a ducted unit, as last reported by MelView."""
 
-    def __init__(self, id, name, status):
+    def __init__(self, id, name, status, data=None):
         """Initialize the zone."""
         self.id = id
         self.name = name
         self.status = status
+        self.data = data or {}
 
 
 class MelViewDevice:
@@ -203,6 +216,8 @@ class MelViewDevice:
         self._localcontrol = localcontrol
         self._localip = None
         self._zones = {}
+        self.configured_zone_ids = set()
+        self._zone_names = {}
 
         self.fan = dict(FANSTAGES[3])
         self.halfdeg = False
@@ -216,6 +231,13 @@ class MelViewDevice:
             "unitcapabilities.aspx", {"unitid": self._deviceid, "v": APIVERSION}
         )
         _LOGGER.debug("Unit capabilities: %s", json.dumps(self._caps, indent=2))
+        if self.linear_zones:
+            for zone in self._caps.get("zones") or []:
+                zone_id = zone.get("id", zone.get("zoneid"))
+                if str(zone_id) in ZONE_IDS:
+                    self._zone_names[int(zone_id)] = zone.get("name")
+                    if str(zone.get("display")) == "1":
+                        self.configured_zone_ids.add(int(zone_id))
         if self._localcontrol:
             self._localip = self._caps.get("localip")
             if not self._localip:
@@ -281,6 +303,21 @@ class MelViewDevice:
             )
         return True
 
+    @property
+    def linear_zones(self):
+        """Whether the unit identifies a second-generation linear zone controller."""
+        caps = self._caps or {}
+        return (
+            caps.get("unittype") == "ATA"
+            and str(caps.get("zonever")) == "2"
+            and str(caps.get("linear")) == "1"
+        )
+
+    @property
+    def _command_version(self):
+        """Use the Wi-Fi Control app's zone payload on linear units only."""
+        return 5 if self.linear_zones else APIVERSION
+
     async def async_refresh_device_info(self):
         """Fetch and return the current unit state.
 
@@ -290,7 +327,7 @@ class MelViewDevice:
         self._last_info_time_s = time.time()
 
         data = await self._authentication.async_api_post(
-            "unitcommand.aspx", {"unitid": self._deviceid, "v": APIVERSION}
+            "unitcommand.aspx", {"unitid": self._deviceid, "v": self._command_version}
         )
         if missing := [key for key in ("fault", "error") if key not in data]:
             _LOGGER.debug("Unexpected unit data: %s", data)
@@ -323,11 +360,19 @@ class MelViewDevice:
                 error,
             )
 
-        if "zones" in self._json:
-            self._zones = {
-                z["zoneid"]: MelViewZone(z["zoneid"], z["name"], z["status"])
-                for z in self._json["zones"]
-            }
+        self._zones = {}
+        for zone in data.get("zones") or []:
+            zone_id = zone.get("zoneid", zone.get("id"))
+            if self.linear_zones and str(zone_id) in ZONE_IDS:
+                zone_id = int(zone_id)
+                self.configured_zone_ids.add(zone_id)
+            if zone_id is not None:
+                self._zones[zone_id] = MelViewZone(
+                    zone_id,
+                    zone.get("name") or self._zone_names.get(zone_id) or str(zone_id),
+                    zone["status"],
+                    zone,
+                )
         return self._json
 
     async def async_is_info_valid(self):
@@ -351,11 +396,15 @@ class MelViewDevice:
             "unitcommand.aspx",
             {
                 "unitid": self._deviceid,
-                "v": APIVERSION,
+                "v": self._command_version,
                 "commands": command,
                 "lc": 1,
             },
         )
+        if data.get("error") not in (None, "", "ok") or data.get("fault"):
+            raise MelViewError(
+                f"Unit reported an error: {data.get('fault') or data.get('error')}"
+            )
         _LOGGER.debug("Command sent to server")
 
         if self._localip:
@@ -511,13 +560,82 @@ class MelViewDevice:
         await self._async_ensure_power_on()
         return await self.async_send_command(f"MD{self.modes[mode]}")
 
+    def zone_target_field(self):
+        """Select the room target used by the current fixed heating/cooling mode."""
+        return {"1": "heat", "3": "cool"}.get(str((self._json or {}).get("setmode")))
+
+    def zone_target_limits(self):
+        """Apply the unit capabilities and, in manual system control, the main target."""
+        field = self.zone_target_field()
+        if (
+            not self.linear_zones
+            or field is None
+            or str(self._json.get("power")) != "1"
+        ):
+            return None
+        bounds = self.temp_ranges.get(HVACMode(field), {})
+        low, high = _number(bounds.get("min")), _number(bounds.get("max"))
+        if low is None or high is None:
+            return None
+        if str(self._json.get("ztc")) != "1":
+            main = _number(self._json.get(f"set{field}"))
+            if main is None or main <= 0:
+                return None
+            if field == "cool":
+                low = max(low, main)
+            else:
+                high = min(high, main)
+        return (low, high) if 0 < low <= high else None
+
+    def zone_target(self, zone):
+        """Return a writable target for a sensed zone using automatic airflow."""
+        if zone is None or str(zone.data.get("damper")) != "128":
+            return None
+        if _number(zone.data.get("temp", zone.data.get("roomtemp"))) is None:
+            return None
+        target = _number(zone.data.get(self.zone_target_field()))
+        return target if target is not None and target > 0 else None
+
+    async def async_set_zone_target(self, requested_id, temperature):
+        """Validate every requested room before sending one batch of setpoints."""
+        await self.async_is_info_valid()
+        limits = self.zone_target_limits()
+        step = 0.5 if self.halfdeg else 1
+        if (
+            not limits
+            or not limits[0] <= temperature <= limits[1]
+            or temperature % step
+        ):
+            raise MelViewValidationError(
+                "Temperature is outside the available zone range or step"
+            )
+        prefix = "ZH" if self.zone_target_field() == "heat" else "ZL"
+        commands = []
+        zone_ids = (
+            sorted(self.configured_zone_ids) if requested_id is None else [requested_id]
+        )
+        if not zone_ids:
+            raise MelViewValidationError("No configured zones")
+        for zone_id in zone_ids:
+            target = self.zone_target(self.get_zone(zone_id))
+            if target is None or str(zone_id) not in ZONE_IDS:
+                raise MelViewValidationError(f"Zone {zone_id} has no adjustable target")
+            if target != temperature:
+                commands.append(f"{prefix}{int(zone_id) % 10}{temperature:g}")
+        if commands:
+            await self.async_send_command(",".join(commands))
+
     async def async_enable_zone(self, zoneid):
         """Turn on a zone."""
-        return await self.async_send_command(f"Z{zoneid}1")
+        return await self.async_send_command(
+            f"Z{0 if str(zoneid) == '10' else zoneid}1"
+        )
 
     async def async_disable_zone(self, zoneid):
         """Turn off a zone."""
-        return await self.async_send_command(f"Z{zoneid}0")
+        return await self.async_send_command(
+            f"Z{0 if str(zoneid) == '10' else zoneid}0"
+        )
 
     async def async_power_on(self):
         """Turn on the unit."""

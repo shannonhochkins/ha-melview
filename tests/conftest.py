@@ -162,6 +162,10 @@ class MelViewApi:
 
     def _apply(self, command: str) -> None:
         """Update the unit state the way the real unit would."""
+        if "," in command:
+            for part in command.split(","):
+                self._apply(part)
+            return
         code, value = command[:2], command[2:]
         if code == "PW":
             self.unit["power"] = int(value)
@@ -171,6 +175,11 @@ class MelViewApi:
             self.unit["settemp"] = f"{float(value):g}"
         elif code == "FS":
             self.unit["setfan"] = int(float(value))
+        elif code in {"ZH", "ZL"}:
+            zone_id = int(value[0]) or 10
+            for zone in self.unit["zones"]:
+                if zone.get("id", zone.get("zoneid")) == zone_id:
+                    zone["heat" if code == "ZH" else "cool"] = float(value[1:])
         elif command[0] == "Z":
             zone_id, status = int(command[1:-1]), int(command[-1])
             for zone in self.unit["zones"]:

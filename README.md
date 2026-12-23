@@ -40,6 +40,12 @@ Local commands can be changed later under **Settings → Devices & services → 
 
 Each unit gets a room temperature sensor (and the [Lossnay sensors](#lossnay-support)). To hide one you don't need, disable it on its entity settings page.
 
+## Linear zone temperature control
+
+On second-generation linear air-to-air controllers, add **All zones target temperature** to your Home Assistant dashboard to set the same target in every configured room. Each room also has its own target control. The all-zones value is unknown while rooms have different targets. Changes preserve zone power, spill status, manual damper settings and the other season's target.
+
+The unit must be running in Heat or Cool, with a measured room temperature, automatic airflow and a reported target for each room you change. All zones must be adjustable for a whole-house change. In manual system temperature control the main target limits how warm rooms can be set in Heat or how cold they can be set in Cool. The controls show the state reported by MelView on refresh. They do not change the Mitsubishi wall-screen interface.
+
 ## Compatible devices
 This integration is intended to work with any AU/NZ region Wi-Fi adapter connecting to the melview API:
  - MAC-568IF-E
